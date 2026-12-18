@@ -1,0 +1,31 @@
+name: US Market Daily Patch
+
+on:
+  schedule:
+    # UTC 周一至周五 23:05 = 曼谷时间周二至周六 06:05
+    # 留出约 15 分钟队列缓冲，稳妥早于 06:20-06:50 Apps Script 归档与 07:30 晨间哨兵
+    - cron: '05 23 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  update-patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install --quiet -r requirements.txt
+
+      - name: Update Google Sheet external patch tab
+        env:
+          GCP_SA_JSON: ${{ secrets.GCP_SA_JSON }}
+          US_DASHBOARD_SHEET_ID: ${{ secrets.US_DASHBOARD_SHEET_ID }}
+        run: python scripts/update_us_market_patch.py
