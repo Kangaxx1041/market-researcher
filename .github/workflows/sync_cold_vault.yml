@@ -56,6 +56,8 @@ jobs:
         env:
           GCP_SA_KEY_JSON: ${{ secrets.GCP_SA_JSON }}
           DASHBOARD_SPREADSHEET_ID: ${{ secrets.US_DASHBOARD_SHEET_ID }}
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          
         run: |
           MODE="${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'daily' }}"
           CMD=(python sync_cold_vault.py --mode "$MODE" --years "${{ inputs.years || '5' }}")
