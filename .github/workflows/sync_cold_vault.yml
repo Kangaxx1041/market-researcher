@@ -1,0 +1,68 @@
+name: Sync US Risk Dashboard Cold Vault
+
+on:
+  schedule:
+    # UTC 22:30（曼谷次日 05:30，美东收盘后 1.5~2.5h，早于 06:40 看板刷新与 08:00 早报）
+    - cron: "30 22 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "运行模式（首次上线选 backfill，日常选 daily）"
+        required: true
+        default: "daily"
+        type: choice
+        options:
+          - daily
+          - backfill
+          - init-hotzone
+      years:
+        description: "backfill 回填年数"
+        required: false
+        default: "5"
+        type: string
+      init_hotzone:
+        description: "是否同步写入/重置 每日风控看板!G16:I31 热区公式"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Dry-Run 试跑（不写表）"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: us-risk-cold-vault-lock
+  cancel-in-progress: false
+
+jobs:
+  sync-vault:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install yfinance pandas numpy requests google-api-python-client google-auth
+
+      - name: Run Cold Vault Sync
+        env:
+          GCP_SA_KEY_JSON: ${{ secrets.GCP_SA_JSON }}
+          DASHBOARD_SPREADSHEET_ID: ${{ secrets.US_DASHBOARD_SHEET_ID }}
+        run: |
+          MODE="${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'daily' }}"
+          CMD=(python sync_cold_vault.py --mode "$MODE" --years "${{ inputs.years || '5' }}")
+          if [ "${{ inputs.init_hotzone }}" = "true" ]; then
+            CMD+=(--init-hotzone)
+          fi
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            CMD+=(--dry-run)
+          fi
+          "${CMD[@]}"
