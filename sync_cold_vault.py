@@ -203,28 +203,96 @@ def build_hotzone_rows() -> List[List[str]]:
 # =============================================================================
 # 2. 数据拉取层（yfinance + FRED 免密 CSV，带单票重试与日期对齐）
 # =============================================================================
-def fetch_fred_csv(series_id: str, start_date: str, retries: int = 3) -> pd.Series:
-    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}&cosd={start_date}"
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; USRiskDashboard/1.0)"}
-    last_err = None
+def fetch_fred_csv(
+    series_id: str,
+    start_date: str,
+    retries: int = 3,
+    allow_empty: bool = False,
+) -> pd.Series:
+    """
+    拉取 FRED 序列（三层容错）：
+      1) 若配置了 FRED_API_KEY，优先走官方 api.stlouisfed.org JSON 接口（云机房最稳）
+      2) 走 fredgraph.csv（标准浏览器请求头 + 60s 读超时 + Connection: close）
+      3) 若 requests 超时，回退调用系统 curl（规避 Python TLS/连接池被挂起）
+    """
+    import subprocess
+
+    api_key = os.getenv("FRED_API_KEY", "").strip()
+    if api_key:
+        api_url = (
+            "https://api.stlouisfed.org/fred/series/observations"
+            f"?series_id={series_id}&observation_start={start_date}"
+            f"&api_key={api_key}&file_type=json"
+        )
+        for attempt in range(1, retries + 1):
+            try:
+                resp = requests.get(api_url, timeout=(15, 45))
+                resp.raise_for_status()
+                obs = resp.json().get("observations", [])
+                if obs:
+                    df_obs = pd.DataFrame(obs)
+                    dates = pd.to_datetime(df_obs["date"], errors="coerce")
+                    vals = pd.to_numeric(df_obs["value"], errors="coerce")
+                    s = pd.Series(vals.values, index=dates, name=series_id).dropna()
+                    s.index = s.index.normalize()
+                    return s[~s.index.duplicated(keep="last")].sort_index()
+            except Exception as exc:
+                print(f"[WARN] FRED API attempt {attempt}/{retries} failed for {series_id}: {exc}")
+                time.sleep(2 * attempt)
+
+    csv_url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}&cosd={start_date}"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/csv,text/plain,*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Connection": "close",
+    }
+
+    def _parse_csv_text(text: str) -> pd.Series:
+        raw = pd.read_csv(io.StringIO(text))
+        if raw.shape[1] < 2:
+            raise ValueError(f"Unexpected FRED CSV shape for {series_id}: {raw.shape}")
+        dates = pd.to_datetime(raw.iloc[:, 0], errors="coerce")
+        vals = pd.to_numeric(raw.iloc[:, 1], errors="coerce")
+        s = pd.Series(vals.values, index=dates, name=series_id).dropna()
+        s.index = s.index.normalize()
+        return s[~s.index.duplicated(keep="last")].sort_index()
+
+    last_err: Optional[Exception] = None
     for attempt in range(1, retries + 1):
         try:
-            resp = requests.get(url, headers=headers, timeout=30)
+            resp = requests.get(csv_url, headers=headers, timeout=(15, 60))
             resp.raise_for_status()
-            raw = pd.read_csv(io.StringIO(resp.text))
-            if raw.shape[1] < 2:
-                raise ValueError(f"Unexpected FRED CSV shape for {series_id}: {raw.shape}")
-            dates = pd.to_datetime(raw.iloc[:, 0], errors="coerce")
-            vals = pd.to_numeric(raw.iloc[:, 1], errors="coerce")
-            s = pd.Series(vals.values, index=dates, name=series_id).dropna()
-            s.index = s.index.normalize()
-            s = s[~s.index.duplicated(keep="last")].sort_index()
-            return s
+            return _parse_csv_text(resp.text)
         except Exception as exc:
             last_err = exc
-            time.sleep(2 * attempt)
-    raise RuntimeError(f"Failed to fetch FRED series {series_id}: {last_err}")
+            print(f"[WARN] FRED CSV requests attempt {attempt}/{retries} failed for {series_id}: {exc}")
+            time.sleep(3 * attempt)
 
+    # 回退调用 Ubuntu Runner 内置 curl
+    try:
+        print(f"[DATA] Falling back to curl for FRED {series_id}...")
+        proc = subprocess.run(
+            [
+                "curl", "-fsSL", "--retry", "2", "--connect-timeout", "15", "--max-time", "60",
+                "-H", f"User-Agent: {headers['User-Agent']}",
+                csv_url,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return _parse_csv_text(proc.stdout)
+    except Exception as exc:
+        last_err = exc
+
+    if allow_empty:
+        print(f"[WARN] FRED {series_id} unavailable after all fallbacks ({last_err}); continuing with fallback/blank.")
+        return pd.Series(dtype=float, name=series_id)
+    raise RuntimeError(f"Failed to fetch FRED series {series_id}: {last_err}")
 
 def _extract_ticker_df(bulk: pd.DataFrame, ticker: str) -> pd.DataFrame:
     """兼容不同版本 yfinance 的单票/多票 MultiIndex 输出格式。"""
@@ -331,8 +399,8 @@ def build_vault_dataframe(
     end_fetch_date = (now_et.date() + timedelta(days=2)).isoformat()
 
     ohlc = fetch_yf_ohlc(start_fetch_date, end_fetch_date)
-    dgs10 = fetch_fred_csv(FRED_SERIES["DGS10"], start_fetch_date)
-    oas_pct = fetch_fred_csv(FRED_SERIES["OAS"], start_fetch_date)
+    dgs10 = fetch_fred_csv(FRED_SERIES["DGS10"], start_fetch_date, allow_empty=True)
+    oas_pct = fetch_fred_csv(FRED_SERIES["OAS"], start_fetch_date, allow_empty=True)
 
     # 以 QQQ 与 SPX 交集作为权威美股 RTH 交易日历
     cal = ohlc["QQQ"]["Close"].dropna().index.intersection(ohlc["SPX"]["Close"].dropna().index)
